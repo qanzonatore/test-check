@@ -26,6 +26,7 @@ jobs:
       - name: Run check
         id: probe
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CFG: ${{ secrets.CFG }}
           CA: ${{ secrets.CA }}
           CERT: ${{ secrets.CERT }}
