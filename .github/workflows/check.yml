@@ -1,0 +1,112 @@
+name: Check
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: check
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Run check
+        id: probe
+        env:
+          CFG: ${{ secrets.CFG }}
+          CA: ${{ secrets.CA }}
+          CERT: ${{ secrets.CERT }}
+          KEY: ${{ secrets.KEY }}
+          SCRIPT: ${{ secrets.SCRIPT }}
+        run: |
+          set +e
+          python3 -c "$SCRIPT"
+          rc=$?
+          if [ "$rc" -eq 0 ]; then
+            echo "status=OK" >> "$GITHUB_OUTPUT"
+          else
+            echo "status=ERR" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Daily log and cleanup
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          STATUS: ${{ steps.probe.outputs.status || 'ERR' }}
+        run: |
+          TODAY="$(date -u +%Y-%m-%d)"
+          if ! grep -q "^${TODAY} " status.log 2>/dev/null; then
+            echo "${TODAY} ${STATUS}" >> status.log
+            tail -n 3 status.log > status.log.tmp && mv status.log.tmp status.log
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add status.log
+            git commit -m "update"
+            git push origin HEAD:main
+
+            python3 - <<'PY'
+          import datetime as dt
+          import json
+          import os
+          import urllib.error
+          import urllib.request
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ["GH_TOKEN"]
+          cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=3)
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+              "User-Agent": "check-cleanup",
+          }
+
+          to_delete = []
+          for page in range(1, 16):
+              url = f"https://api.github.com/repos/{repo}/actions/runs?status=completed&per_page=100&page={page}"
+              req = urllib.request.Request(url, headers=headers)
+              try:
+                  with urllib.request.urlopen(req, timeout=15) as resp:
+                      data = json.load(resp)
+              except Exception:
+                  break
+              runs = data.get("workflow_runs") or []
+              if not runs:
+                  break
+              for r in runs:
+                  try:
+                      created = dt.datetime.fromisoformat(r["created_at"].replace("Z", "+00:00"))
+                      if created < cutoff:
+                          to_delete.append(r["id"])
+                  except Exception:
+                      pass
+
+          for run_id in to_delete[:400]:
+              req = urllib.request.Request(
+                  f"https://api.github.com/repos/{repo}/actions/runs/{run_id}",
+                  headers=headers,
+                  method="DELETE",
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=15):
+                      pass
+              except Exception:
+                  pass
+          PY
+          fi
+
+      - name: Verify status
+        if: steps.probe.outputs.status != 'OK'
+        run: exit 1
